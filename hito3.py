@@ -208,7 +208,7 @@ class LineaTransmision(ElementoRed):
             resistencia_pu: Resistencia serie en p.u. (>= 0).
             reactancia_pu: Reactancia serie en p.u. (> 0).
             capacidad_max: Límite térmico de transporte en MW (> 0).
-            susceptancia_shunt_pu: Susceptancia capacitiva total en p.u. (>= 0).
+            susceptancia_shunt_pu: Susceptancia shunt total en p.u. (>= 0).
             capacidad: Flujo actual transportado en MW.
             perdidas: Pérdidas porcentuales estimadas en [0, 100].
 
@@ -859,7 +859,7 @@ class SistemaPotencia:
         ax3.legend(loc="upper right", fontsize=8, frameon=True)
 
         nombres_lin = [
-            ln.replace("L", "L", 1) for ln in resultados_flujo["nombres_lineas"]
+            ln for ln in resultados_flujo["nombres_lineas"]
         ]
         carg_pct = resultados_flujo["cargabilidad_pct"]
         sobre = resultados_flujo["sobrecargadas"]
