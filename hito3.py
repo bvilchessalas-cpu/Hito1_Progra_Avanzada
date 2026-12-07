@@ -1,8 +1,9 @@
-"""Simulador de Sistemas de Potencia: Despacho Económico y Flujo en Red.
+"""Simulador de Sistemas de Potencia: Despacho Seguro y Flujo en Red.
 
 Proyecto Semestral EL4203 - Programación Avanzada (Opción A).
-Hito 3: Vectorización matricial con NumPy, resolución de Y_bus * V = I,
-cumplimiento estricto PEP8 y gráficos bajo estándar IEEE.
+Hito Final: Despacho económico con restricción de penetración ERNC y reserva
+en giro síncrona, flujo nodal vectorizado Y_bus * V = I, contingencias N-1
+y exportación de gráficos bajo estándar IEEE.
 """
 
 import math
@@ -16,14 +17,7 @@ class ElementoRed:
     """Clase base para representar un elemento de la red eléctrica."""
 
     def __init__(self, nombre: str) -> None:
-        """Inicializa el elemento validando su identificador único.
-
-        Args:
-            nombre: Identificador textual del elemento.
-
-        Raises:
-            ValueError: Si el nombre está vacío o no es texto válido.
-        """
+        """Inicializa el elemento validando su identificador único."""
         if not isinstance(nombre, str) or not nombre.strip():
             raise ValueError("El nombre del elemento debe ser texto no vacío.")
         self.__nombre = nombre.strip()
@@ -34,7 +28,7 @@ class ElementoRed:
 
 
 class Generador(ElementoRed):
-    """Representa una unidad generadora con límites técnicos y costo."""
+    """Representa una unidad generadora con límites técnicos y tecnología."""
 
     def __init__(
         self,
@@ -42,18 +36,10 @@ class Generador(ElementoRed):
         potencia: float,
         potencia_max: float,
         costo_operacion: float,
+        tecnologia: str = "Convencional",
+        es_ernc: bool = False,
     ) -> None:
-        """Inicializa un generador validando sus parámetros físicos.
-
-        Args:
-            nombre: Identificador del generador.
-            potencia: Potencia activa inicial en MW (0 o en [P_min, P_max]).
-            potencia_max: Capacidad máxima de generación en MW (> 0).
-            costo_operacion: Costo marginal de operación en USD/MWh (>= 0).
-
-        Raises:
-            ValueError: Si algún parámetro viola los límites físicos.
-        """
+        """Inicializa un generador validando sus parámetros físicos."""
         super().__init__(nombre)
         if potencia_max <= 0:
             raise ValueError("La potencia máxima debe ser mayor a 0 MW.")
@@ -63,17 +49,19 @@ class Generador(ElementoRed):
         self.__potencia_max = float(potencia_max)
         self.__potencia_min = float(potencia_max) * 0.1
         self.__costo_operacion = float(costo_operacion)
+        self.__tecnologia = str(tecnologia).strip() or "Convencional"
+        self.__es_ernc = bool(es_ernc)
         self.__potencia = 0.0
         self.set_potencia(potencia)
 
     def get_info(self) -> str:
         """Retorna una descripción resumida del estado del generador."""
+        tipo = "ERNC" if self.__es_ernc else "Síncrono"
         return (
-            f"Generador: {self.get_nombre()}, "
-            f"Potencia: {self.__potencia:.2f} MW, "
-            f"Máxima: {self.__potencia_max:.1f} MW, "
-            f"Mínima: {self.__potencia_min:.1f} MW, "
-            f"Costo: {self.__costo_operacion:.1f} USD/MWh"
+            f"Generador: {self.get_nombre()} [{self.__tecnologia}/{tipo}], "
+            f"P={self.__potencia:.2f} MW, "
+            f"Rango=[{self.__potencia_min:.1f}, {self.__potencia_max:.1f}] MW, "
+            f"Costo={self.__costo_operacion:.1f} USD/MWh"
         )
 
     def get_potencia(self) -> float:
@@ -92,17 +80,22 @@ class Generador(ElementoRed):
         """Retorna el costo variable de operación en USD/MWh."""
         return self.__costo_operacion
 
+    def get_tecnologia(self) -> str:
+        """Retorna la tecnología primaria de generación."""
+        return self.__tecnologia
+
+    def es_renovable_variable(self) -> bool:
+        """Indica si la unidad corresponde a generación ERNC variable."""
+        return self.__es_ernc
+
+    def get_reserva_disponible(self) -> float:
+        """Retorna la reserva rotante al alza si la unidad está encendida."""
+        if self.__es_ernc or self.__potencia <= 1e-6:
+            return 0.0
+        return max(0.0, self.__potencia_max - self.__potencia)
+
     def set_potencia(self, potencia: float) -> None:
-        """Actualiza la potencia despachada respetando el rango técnico.
-
-        Permite 0.0 MW (unidad apagada) o valores en [P_min, P_max].
-
-        Args:
-            potencia: Nueva potencia activa en MW.
-
-        Raises:
-            ValueError: Si la potencia está fuera del rango permitido.
-        """
+        """Actualiza la potencia despachada respetando el rango técnico."""
         pot = float(potencia)
         tol = 1e-6
         en_rango = (
@@ -116,7 +109,7 @@ class Generador(ElementoRed):
             )
         else:
             raise ValueError(
-                f"Potencia {pot} MW fuera de rango técnico "
+                f"Potencia {pot:.2f} MW fuera de rango técnico "
                 f"[{self.__potencia_min}, {self.__potencia_max}] MW o 0 MW."
             )
 
@@ -130,16 +123,7 @@ class Carga(ElementoRed):
         demanda: float,
         factor_potencia: float = 0.95,
     ) -> None:
-        """Inicializa una carga eléctrica con demanda activa y factor de pot.
-
-        Args:
-            nombre: Identificador de la carga.
-            demanda: Demanda activa en MW (>= 0).
-            factor_potencia: Factor de potencia inductivo en (0, 1].
-
-        Raises:
-            ValueError: Si la demanda es negativa o el fp es inválido.
-        """
+        """Inicializa una carga eléctrica con demanda activa y fp."""
         super().__init__(nombre)
         if not (0.0 < factor_potencia <= 1.0):
             raise ValueError("El factor de potencia debe estar en (0, 1].")
@@ -170,14 +154,7 @@ class Carga(ElementoRed):
         return self.__demanda * math.tan(angulo)
 
     def set_demanda(self, demanda: float) -> None:
-        """Actualiza la demanda activa validando que no sea negativa.
-
-        Args:
-            demanda: Potencia demandada en MW.
-
-        Raises:
-            ValueError: Si la demanda es menor que cero.
-        """
+        """Actualiza la demanda activa validando que no sea negativa."""
         if demanda >= 0:
             self.__demanda = float(demanda)
         else:
@@ -199,22 +176,7 @@ class LineaTransmision(ElementoRed):
         capacidad: float = 0.0,
         perdidas: float = 0.0,
     ) -> None:
-        """Inicializa una línea con topología y parámetros eléctricos en p.u.
-
-        Args:
-            nombre: Identificador de la línea.
-            nodo_origen: Nombre de la barra de envío.
-            nodo_destino: Nombre de la barra de recepción.
-            resistencia_pu: Resistencia serie en p.u. (>= 0).
-            reactancia_pu: Reactancia serie en p.u. (> 0).
-            capacidad_max: Límite térmico de transporte en MW (> 0).
-            susceptancia_shunt_pu: Susceptancia shunt total en p.u. (>= 0).
-            capacidad: Flujo actual transportado en MW.
-            perdidas: Pérdidas porcentuales estimadas en [0, 100].
-
-        Raises:
-            ValueError: Si la topología o los parámetros son inválidos.
-        """
+        """Inicializa una línea con topología y parámetros eléctricos."""
         super().__init__(nombre)
         if nodo_origen == nodo_destino:
             raise ValueError(
@@ -239,15 +201,18 @@ class LineaTransmision(ElementoRed):
         self.__capacidad_max = float(capacidad_max)
         self.__perdidas = float(perdidas)
         self.__capacidad = 0.0
+        self.__flujo_actual_mw = 0.0
         self.set_capacidad(capacidad)
 
     def get_info(self) -> str:
         """Retorna una descripción resumida de la línea de transmisión."""
+        estado = "SOBRECARGA" if self.esta_sobrecargada() else "OK"
         return (
             f"Línea {self.get_nombre()} "
             f"[{self.__nodo_origen} -> {self.__nodo_destino}]: "
             f"Z=({self.__resistencia_pu:.3f}+j{self.__reactancia_pu:.3f}) pu, "
-            f"Flujo={self.__capacidad:.1f}/{self.__capacidad_max:.1f} MW"
+            f"Flujo={self.__flujo_actual_mw:.1f}/{self.__capacidad_max:.1f} "
+            f"MW [{estado}]"
         )
 
     def get_nodo_origen(self) -> str:
@@ -271,7 +236,7 @@ class LineaTransmision(ElementoRed):
         return self.__susceptancia_shunt_pu
 
     def get_capacidad(self) -> float:
-        """Retorna el flujo actual asignado a la línea en MW."""
+        """Retorna la capacidad operativa asignada en MW."""
         return self.__capacidad
 
     def get_capacidad_max(self) -> float:
@@ -282,37 +247,37 @@ class LineaTransmision(ElementoRed):
         """Retorna el porcentaje de pérdidas."""
         return self.__perdidas
 
+    def get_flujo_actual_mw(self) -> float:
+        """Retorna la magnitud del flujo activo calculado en MW."""
+        return self.__flujo_actual_mw
+
+    def esta_sobrecargada(self) -> bool:
+        """Indica si el flujo calculado excede el límite térmico."""
+        return self.__flujo_actual_mw > self.__capacidad_max + 1e-6
+
     def set_capacidad(self, capacidad: float) -> None:
-        """Actualiza el flujo actual dentro del límite térmico.
-
-        Args:
-            capacidad: Flujo de potencia en MW en [0, capacidad_max].
-
-        Raises:
-            ValueError: Si supera el límite térmico o es negativo.
-        """
+        """Actualiza la capacidad asignada dentro del límite térmico."""
         if 0 <= capacidad <= self.__capacidad_max:
             self.__capacidad = float(capacidad)
         else:
             raise ValueError(
-                f"Flujo {capacidad} MW fuera de rango "
+                f"Capacidad {capacidad} MW fuera de rango "
                 f"[0, {self.__capacidad_max}] MW."
             )
+
+    def set_flujo_actual_mw(self, flujo_mw: float) -> None:
+        """Registra la magnitud del flujo real obtenido del flujo de red."""
+        if flujo_mw < 0:
+            raise ValueError("La magnitud del flujo no puede ser negativa.")
+        self.__flujo_actual_mw = float(flujo_mw)
+        self.__capacidad = min(float(flujo_mw), self.__capacidad_max)
 
 
 class Nodo(ElementoRed):
     """Representa una barra eléctrica que agrupa generadores y cargas."""
 
     def __init__(self, nombre: str, voltaje_nominal_kv: float = 220.0) -> None:
-        """Inicializa una barra del sistema de potencia.
-
-        Args:
-            nombre: Identificador único de la barra.
-            voltaje_nominal_kv: Tensión nominal en kV (> 0).
-
-        Raises:
-            ValueError: Si el voltaje nominal no es positivo.
-        """
+        """Inicializa una barra del sistema de potencia."""
         super().__init__(nombre)
         if voltaje_nominal_kv <= 0:
             raise ValueError("El voltaje nominal debe ser positivo.")
@@ -368,18 +333,10 @@ class Nodo(ElementoRed):
 
 
 class SistemaPotencia:
-    """Gestor integral del sistema: topología, despacho y flujo matricial."""
+    """Gestor integral del sistema: topología, despacho seguro y flujo."""
 
     def __init__(self, nombre: str, s_base_mva: float = 100.0) -> None:
-        """Inicializa el sistema de potencia.
-
-        Args:
-            nombre: Nombre del sistema simulado.
-            s_base_mva: Potencia base trifásica en MVA (> 0) para cálculos p.u.
-
-        Raises:
-            ValueError: Si s_base_mva no es positiva.
-        """
+        """Inicializa el sistema de potencia."""
         if s_base_mva <= 0:
             raise ValueError("La potencia base debe ser mayor a 0 MVA.")
         self.__nombre = nombre
@@ -503,30 +460,75 @@ class SistemaPotencia:
         self.__generadores = self._mergesort_generadores(self.__generadores)
         return list(self.__generadores)
 
-    def ejecutar_despacho_economico(self) -> float:
-        """Ejecuta el despacho por orden de mérito y retorna el costo total.
+    def _ajustar_holgura_previa(
+        self,
+        despachados: list[Generador],
+        deficit_mw: float,
+    ) -> float:
+        """Reduce potencia en unidades previas con holgura sobre su P_min."""
+        pendiente = deficit_mw
+        for prev in reversed(despachados):
+            if pendiente <= 1e-6:
+                break
+            holgura = prev.get_potencia() - prev.get_potencia_min()
+            if holgura > 1e-6:
+                reduccion = min(holgura, pendiente)
+                prev.set_potencia(prev.get_potencia() - reduccion)
+                pendiente -= reduccion
+        return deficit_mw - pendiente
 
-        Utiliza Mergesort O(n log n) para clasificar las unidades y asigna
-        potencia respetando los mínimos técnicos. Si la demanda residual es
-        inferior al P_min de una unidad entrante, intenta ajustar a la baja
-        la unidad anterior si posee holgura sobre su propio P_min.
+    def ejecutar_despacho_economico(
+        self,
+        max_penetracion_ernc: float = 1.0,
+        reserva_en_giro_pct: float = 0.0,
+    ) -> dict[str, float]:
+        """Ejecuta despacho económico con restricciones de estabilidad.
+
+        Aplica Mergesort O(n log n) para ordenar por mérito e incorpora:
+        1. Tope máximo de generación ERNC (% de la demanda) para inercia.
+        2. Reserva en giro síncrona mínima (% de la demanda), encendiendo
+           unidades de respaldo en P_min si la holgura rotante es menor.
+
+        Args:
+            max_penetracion_ernc: Fracción máxima de demanda cubierta por ERNC
+                en (0, 1]. Por defecto 1.0 (sin restricción).
+            reserva_en_giro_pct: Fracción mínima de demanda exigida como
+                reserva rotante síncrona en [0, 1]. Por defecto 0.0.
 
         Returns:
-            Costo operativo horario total en USD/h.
+            Diccionario con métricas económicas y de seguridad operativa.
 
         Raises:
-            ValueError: Si la demanda supera la capacidad instalada total.
+            ValueError: Si los parámetros son inválidos o el sistema no puede
+                cubrir la demanda y la reserva exigida.
         """
-        demanda_pendiente = self.demanda_total()
-        capacidad_total = sum(g.get_potencia_max() for g in self.__generadores)
+        if not (0.0 < max_penetracion_ernc <= 1.0):
+            raise ValueError("max_penetracion_ernc debe estar en (0, 1].")
+        if not (0.0 <= reserva_en_giro_pct <= 1.0):
+            raise ValueError("reserva_en_giro_pct debe estar en [0, 1].")
 
-        if demanda_pendiente > capacidad_total:
+        demanda_tot = self.demanda_total()
+        capacidad_total = sum(g.get_potencia_max() for g in self.__generadores)
+        reserva_req_mw = demanda_tot * reserva_en_giro_pct
+
+        if demanda_tot > capacidad_total:
             raise ValueError(
-                f"Demanda ({demanda_pendiente} MW) supera capacidad instalada "
+                f"Demanda ({demanda_tot} MW) supera capacidad instalada "
                 f"({capacidad_total} MW)."
             )
 
         generadores_ord = self.ordenar_generadores_por_merito()
+        for gen in generadores_ord:
+            gen.set_potencia(0.0)
+
+        techo_ernc_mw = demanda_tot * max_penetracion_ernc
+        ernc_despachada_mw = 0.0
+        ernc_disponible_mw = sum(
+            g.get_potencia_max()
+            for g in generadores_ord
+            if g.es_renovable_variable()
+        )
+        demanda_pendiente = demanda_tot
         despachados: list[Generador] = []
 
         for gen in generadores_ord:
@@ -535,31 +537,92 @@ class SistemaPotencia:
                 continue
 
             p_min = gen.get_potencia_min()
-            p_max = gen.get_potencia_max()
+            p_max_efectiva = gen.get_potencia_max()
 
-            if demanda_pendiente >= p_max:
-                p_asignada = p_max
+            if gen.es_renovable_variable():
+                cupo_ernc = max(0.0, techo_ernc_mw - ernc_despachada_mw)
+                p_max_efectiva = min(p_max_efectiva, cupo_ernc)
+                if p_max_efectiva < p_min - 1e-6:
+                    gen.set_potencia(0.0)
+                    continue
+
+            if demanda_pendiente >= p_max_efectiva:
+                p_asignada = p_max_efectiva
             elif demanda_pendiente >= p_min:
                 p_asignada = demanda_pendiente
             else:
                 deficit_min = p_min - demanda_pendiente
-                if despachados:
-                    prev = despachados[-1]
-                    holgura = prev.get_potencia() - prev.get_potencia_min()
-                    if holgura >= deficit_min:
-                        prev.set_potencia(prev.get_potencia() - deficit_min)
-                        demanda_pendiente += deficit_min
+                recuperado = self._ajustar_holgura_previa(
+                    despachados, deficit_min
+                )
+                if recuperado + 1e-6 < deficit_min:
+                    raise ValueError(
+                        "Infactible cumplir balance exacto por mínimos "
+                        "técnicos de las unidades."
+                    )
+                demanda_pendiente += recuperado
                 p_asignada = p_min
 
             gen.set_potencia(p_asignada)
             demanda_pendiente -= p_asignada
             despachados.append(gen)
+            if gen.es_renovable_variable():
+                ernc_despachada_mw += p_asignada
+
+        if demanda_pendiente > 1e-5:
+            raise ValueError(
+                f"Faltaron {demanda_pendiente:.2f} MW por abastecer debido "
+                f"al tope de penetración ERNC ({max_penetracion_ernc:.0%})."
+            )
+
+        # Verificación de Reserva en Giro Síncrona (Unit Commitment de apoyo)
+        reserva_actual = self.reserva_sincrona_total()
+        if reserva_actual + 1e-6 < reserva_req_mw:
+            apagados_conv = [
+                g
+                for g in generadores_ord
+                if not g.es_renovable_variable() and g.get_potencia() <= 1e-6
+            ]
+            for gen_apoyo in apagados_conv:
+                if reserva_actual + 1e-6 >= reserva_req_mw:
+                    break
+                p_min_apoyo = gen_apoyo.get_potencia_min()
+                recuperado = self._ajustar_holgura_previa(
+                    despachados, p_min_apoyo
+                )
+                if recuperado + 1e-6 >= p_min_apoyo:
+                    gen_apoyo.set_potencia(p_min_apoyo)
+                    despachados.append(gen_apoyo)
+                    reserva_actual = self.reserva_sincrona_total()
+
+        if reserva_actual + 1e-6 < reserva_req_mw:
+            raise ValueError(
+                f"Reserva en giro insuficiente: {reserva_actual:.1f} MW "
+                f"disponibles vs {reserva_req_mw:.1f} MW exigidos."
+            )
 
         costo_total = sum(
             g.get_potencia() * g.get_costo_operacion()
             for g in generadores_ord
         )
-        return costo_total
+        penetracion_real = (
+            (ernc_despachada_mw / demanda_tot) * 100.0
+            if demanda_tot > 0
+            else 0.0
+        )
+        curtailment_mw = max(
+            0.0,
+            min(ernc_disponible_mw, demanda_tot) - ernc_despachada_mw,
+        )
+
+        return {
+            "costo_total_usd_h": costo_total,
+            "ernc_despachada_mw": ernc_despachada_mw,
+            "penetracion_ernc_pct": penetracion_real,
+            "curtailment_ernc_mw": curtailment_mw,
+            "reserva_requerida_mw": reserva_req_mw,
+            "reserva_sincrona_mw": reserva_actual,
+        }
 
     def potencia_generada_total(self) -> float:
         """Retorna la potencia total generada actualmente en MW."""
@@ -569,24 +632,20 @@ class SistemaPotencia:
         """Retorna la demanda total conectada al sistema en MW."""
         return sum(c.get_demanda() for c in self.__cargas)
 
+    def reserva_sincrona_total(self) -> float:
+        """Retorna la reserva rotante total en unidades síncronas encendidas."""
+        return sum(g.get_reserva_disponible() for g in self.__generadores)
+
     def construir_y_bus(
         self,
+        lineas_activas: Optional[list[LineaTransmision]] = None,
     ) -> tuple[np.ndarray, list[str], dict[str, int]]:
-        """Ensambla la matriz de admitancia nodal Y_bus de forma vectorizada.
-
-        Construye la matriz de incidencia A (M x N) sin utilizar ciclos for
-        sobre filas o columnas de matrices, y evalúa:
-        Y_bus = (A^T * y_serie) @ A + diag(|A|^T * y_shunt).
-
-        Returns:
-            Tupla con (Y_bus compleja N x N, lista de nombres de barra,
-            diccionario nombre -> índice matricial).
-
-        Raises:
-            ValueError: Si hay menos de 2 nodos o ninguna línea registrada.
-        """
+        """Ensambla la matriz de admitancia nodal Y_bus de forma vectorizada."""
+        lineas = (
+            self.__lineas if lineas_activas is None else list(lineas_activas)
+        )
         num_nodos = len(self.__nodos)
-        num_lineas = len(self.__lineas)
+        num_lineas = len(lineas)
         if num_nodos < 2 or num_lineas == 0:
             raise ValueError(
                 "Se requieren al menos 2 nodos y 1 línea para formar Y_bus."
@@ -598,22 +657,19 @@ class SistemaPotencia:
         }
 
         orig_idx = np.array(
-            [indice_nodo[ln.get_nodo_origen()] for ln in self.__lineas],
-            dtype=int,
+            [indice_nodo[ln.get_nodo_origen()] for ln in lineas], dtype=int
         )
         dest_idx = np.array(
-            [indice_nodo[ln.get_nodo_destino()] for ln in self.__lineas],
-            dtype=int,
+            [indice_nodo[ln.get_nodo_destino()] for ln in lineas], dtype=int
         )
         r_pu = np.array(
-            [ln.get_resistencia_pu() for ln in self.__lineas], dtype=float
+            [ln.get_resistencia_pu() for ln in lineas], dtype=float
         )
         x_pu = np.array(
-            [ln.get_reactancia_pu() for ln in self.__lineas], dtype=float
+            [ln.get_reactancia_pu() for ln in lineas], dtype=float
         )
         b_sh_pu = np.array(
-            [ln.get_susceptancia_shunt_pu() for ln in self.__lineas],
-            dtype=float,
+            [ln.get_susceptancia_shunt_pu() for ln in lineas], dtype=float
         )
 
         y_serie = 1.0 / (r_pu + 1j * x_pu)
@@ -633,26 +689,18 @@ class SistemaPotencia:
         self,
         nombre_nodo_slack: str,
         voltaje_slack_pu: complex = 1.0 + 0.0j,
+        lineas_activas: Optional[list[LineaTransmision]] = None,
+        actualizar_estado: bool = True,
     ) -> dict[str, object]:
-        """Resuelve Y * V = I mediante numpy.linalg.solve sin ciclos for.
+        """Resuelve Y * V = I mediante numpy.linalg.solve sin ciclos for."""
+        if abs(voltaje_slack_pu) <= 1e-6:
+            raise ValueError("El voltaje de referencia Slack debe ser != 0.")
 
-        Fija la barra Slack en el voltaje de referencia, calcula los voltajes
-        nodales complejos y determina vectorialmente los flujos de potencia
-        activa y cargabilidad térmica en todas las líneas de transmisión.
-
-        Args:
-            nombre_nodo_slack: Identificador de la barra de referencia.
-            voltaje_slack_pu: Voltaje fasorial de referencia en p.u.
-
-        Returns:
-            Diccionario con resultados matriciales de barras y líneas.
-
-        Raises:
-            KeyError: Si la barra Slack no existe en la tabla hash.
-            ValueError: Si la matriz del sistema es singular (red aislada).
-        """
+        lineas = (
+            self.__lineas if lineas_activas is None else list(lineas_activas)
+        )
         self.obtener_nodo(nombre_nodo_slack)
-        y_bus, nombres_nodos, indice_nodo = self.construir_y_bus()
+        y_bus, nombres_nodos, indice_nodo = self.construir_y_bus(lineas)
         slack_idx = indice_nodo[nombre_nodo_slack]
 
         p_net_mw = np.array(
@@ -690,22 +738,20 @@ class SistemaPotencia:
         i_calc_pu = y_bus @ v_pu
 
         orig_idx = np.array(
-            [indice_nodo[ln.get_nodo_origen()] for ln in self.__lineas],
-            dtype=int,
+            [indice_nodo[ln.get_nodo_origen()] for ln in lineas], dtype=int
         )
         dest_idx = np.array(
-            [indice_nodo[ln.get_nodo_destino()] for ln in self.__lineas],
-            dtype=int,
+            [indice_nodo[ln.get_nodo_destino()] for ln in lineas], dtype=int
         )
         y_serie = np.array(
             [
                 1.0 / (ln.get_resistencia_pu() + 1j * ln.get_reactancia_pu())
-                for ln in self.__lineas
+                for ln in lineas
             ],
             dtype=complex,
         )
         cap_max_mw = np.array(
-            [ln.get_capacidad_max() for ln in self.__lineas], dtype=float
+            [ln.get_capacidad_max() for ln in lineas], dtype=float
         )
 
         v_orig = v_pu[orig_idx]
@@ -717,9 +763,9 @@ class SistemaPotencia:
         cargabilidad_pct = (flujo_abs_mw / cap_max_mw) * 100.0
         sobrecargadas = flujo_abs_mw > cap_max_mw
 
-        for linea, flujo_mw in zip(self.__lineas, flujo_abs_mw):
-            valor_acotado = min(float(flujo_mw), linea.get_capacidad_max())
-            linea.set_capacidad(valor_acotado)
+        if actualizar_estado:
+            for linea, flujo_mw in zip(lineas, flujo_abs_mw):
+                linea.set_flujo_actual_mw(float(flujo_mw))
 
         return {
             "y_bus": y_bus,
@@ -730,13 +776,52 @@ class SistemaPotencia:
             "v_mag_kv": v_mag_kv,
             "v_ang_deg": v_ang_deg,
             "i_calc_pu": i_calc_pu,
-            "nombres_lineas": [ln.get_nombre() for ln in self.__lineas],
+            "nombres_lineas": [ln.get_nombre() for ln in lineas],
             "p_flujo_mw": p_flujo_mw,
             "flujo_abs_mw": flujo_abs_mw,
             "cap_max_mw": cap_max_mw,
             "cargabilidad_pct": cargabilidad_pct,
             "sobrecargadas": sobrecargadas,
         }
+
+    def analizar_contingencias_n1(
+        self,
+        nombre_nodo_slack: str,
+    ) -> list[dict[str, object]]:
+        """Evalúa la seguridad N-1 desconectando cada línea individualmente."""
+        reporte: list[dict[str, object]] = []
+        for idx_falla, linea_falla in enumerate(self.__lineas):
+            sub_lineas = [
+                ln for i, ln in enumerate(self.__lineas) if i != idx_falla
+            ]
+            try:
+                res = self.resolver_flujo_potencia(
+                    nombre_nodo_slack,
+                    lineas_activas=sub_lineas,
+                    actualizar_estado=False,
+                )
+                v_min = float(np.min(res["v_mag_pu"]))
+                carg_max = float(np.max(res["cargabilidad_pct"]))
+                hay_sobrecarga = bool(np.any(res["sobrecargadas"]))
+                estado = "SOBRECARGA" if hay_sobrecarga else "SEGURA"
+                reporte.append(
+                    {
+                        "linea_fuera": linea_falla.get_nombre(),
+                        "estado": estado,
+                        "v_min_pu": v_min,
+                        "carg_max_pct": carg_max,
+                    }
+                )
+            except ValueError:
+                reporte.append(
+                    {
+                        "linea_fuera": linea_falla.get_nombre(),
+                        "estado": "ISLA ELÉCTRICA",
+                        "v_min_pu": 0.0,
+                        "carg_max_pct": 0.0,
+                    }
+                )
+        return reporte
 
     def generar_graficos_ieee(
         self,
@@ -745,21 +830,7 @@ class SistemaPotencia:
         ruta_operacion: str = "flujos_y_despacho_ieee.pdf",
         mostrar: bool = False,
     ) -> tuple[str, str]:
-        """Exporta gráficos de voltajes, flujos y despacho bajo estándar IEEE.
-
-        Cumple estrictamente la normativa IEEE: sin títulos superiores,
-        grillas visibles, ejes rotulados con unidades físicas, paleta de alto
-        contraste y caption técnico inferior.
-
-        Args:
-            resultados_flujo: Salida del método resolver_flujo_potencia.
-            ruta_voltajes: Ruta de exportación del perfil de voltajes (.pdf).
-            ruta_operacion: Ruta de exportación de despacho y flujos (.pdf).
-            mostrar: Si es True, abre las ventanas interactivas de matplotlib.
-
-        Returns:
-            Tupla con las rutas de los archivos generados.
-        """
+        """Exporta gráficos de voltajes, flujos y despacho bajo estándar IEEE."""
         nombres_nodos = [
             n.replace("Barra_", "") for n in resultados_flujo["nombres_nodos"]
         ]
@@ -836,7 +907,10 @@ class SistemaPotencia:
         fig2, (ax3, ax4) = plt.subplots(1, 2, figsize=(10.5, 4.6))
 
         gens = self.__generadores
-        nombres_gen = [g.get_nombre().split("_")[0] for g in gens]
+        nombres_gen = [
+            f"{g.get_nombre().split('_')[0]}\n({g.get_tecnologia()})"
+            for g in gens
+        ]
         p_desp = np.array([g.get_potencia() for g in gens], dtype=float)
         p_max = np.array([g.get_potencia_max() for g in gens], dtype=float)
         x_gen = np.arange(len(gens))
@@ -858,9 +932,7 @@ class SistemaPotencia:
         ax3.grid(True, linestyle="--", alpha=0.6, zorder=0)
         ax3.legend(loc="upper right", fontsize=8, frameon=True)
 
-        nombres_lin = [
-            ln for ln in resultados_flujo["nombres_lineas"]
-        ]
+        nombres_lin = list(resultados_flujo["nombres_lineas"])
         carg_pct = resultados_flujo["cargabilidad_pct"]
         sobre = resultados_flujo["sobrecargadas"]
         colores_lin = np.where(sobre, "#d62728", "#2f4b7c")
@@ -882,7 +954,7 @@ class SistemaPotencia:
         ax4.legend(loc="lower right", fontsize=8, frameon=True)
 
         caption2 = (
-            "Fig. 2: Despacho económico por orden de mérito [MW] (izq.) y "
+            "Fig. 2: Despacho económico con restricciones [MW] (izq.) y "
             "cargabilidad térmica de líneas respecto a su límite [%] (der.)."
         )
         fig2.text(
@@ -914,14 +986,15 @@ class SistemaPotencia:
             f"  {info_gen}\n"
             f"Líneas de transmisión ({len(self.__lineas)}):\n"
             f"  {info_lin}\n"
-            f"Generación total: {self.potencia_generada_total():.1f} MW\n"
-            f"Demanda total:    {self.demanda_total():.1f} MW"
+            f"Generación total: {self.potencia_generada_total():.1f} MW | "
+            f"Demanda total: {self.demanda_total():.1f} MW | "
+            f"Reserva síncrona: {self.reserva_sincrona_total():.1f} MW"
         )
 
 
-def ejecutar_simulacion_demo() -> None:
-    """Construye y ejecuta la simulación completa de 5 barras para Hito 3."""
-    sistema = SistemaPotencia("SEN - Simulación Hito 3", s_base_mva=100.0)
+def crear_sistema_sen_demo() -> SistemaPotencia:
+    """Construye la red de prueba de 5 barras inspirada en el SEN."""
+    sistema = SistemaPotencia("SEN - Simulador Hito Final", s_base_mva=100.0)
 
     barras = [
         Nodo("Barra_Polpaico", 500.0),
@@ -935,19 +1008,19 @@ def ejecutar_simulacion_demo() -> None:
 
     g_diesel = Generador(
         "G1_Diesel_Quillota", potencia=50.0, potencia_max=100.0,
-        costo_operacion=120.0,
+        costo_operacion=120.0, tecnologia="Diésel", es_ernc=False,
     )
     g_solar = Generador(
         "G2_Solar_Polpaico", potencia=80.0, potencia_max=150.0,
-        costo_operacion=15.0,
+        costo_operacion=15.0, tecnologia="Solar", es_ernc=True,
     )
     g_gas = Generador(
         "G3_Gas_Quillota", potencia=100.0, potencia_max=200.0,
-        costo_operacion=55.0,
+        costo_operacion=55.0, tecnologia="Gas", es_ernc=False,
     )
     g_hidro = Generador(
         "G4_Hidro_AltoJahuel", potencia=90.0, potencia_max=180.0,
-        costo_operacion=25.0,
+        costo_operacion=25.0, tecnologia="Hidro", es_ernc=False,
     )
 
     sistema.agregar_generador(g_diesel, "Barra_Quillota")
@@ -1001,36 +1074,108 @@ def ejecutar_simulacion_demo() -> None:
     for linea in lineas:
         sistema.agregar_linea(linea)
 
-    nodo_hash = sistema.obtener_nodo("Barra_Quillota")
-    print(f"[Acceso Hash O(1)] -> {nodo_hash.get_info()}\n")
+    return sistema
 
-    costo_total = sistema.ejecutar_despacho_economico()
-    resultados = sistema.resolver_flujo_potencia("Barra_Polpaico")
 
+def imprimir_resultados_escenario(
+    titulo: str,
+    sistema: SistemaPotencia,
+    metricas: dict[str, float],
+    resultados_flujo: dict[str, object],
+) -> None:
+    """Imprime de forma estructurada las métricas de despacho y flujo."""
+    print(f"\n{'=' * 68}")
+    print(f" {titulo}")
+    print(f"{'=' * 68}")
     print(sistema.get_info())
-    print(f"\nCosto Operativo Total Óptimo: {costo_total:,.2f} USD/h")
+    print("\n--- Indicadores Económicos y de Estabilidad ---")
+    print(f"  Costo Operativo Total : {metricas['costo_total_usd_h']:,.2f} USD/h")
+    print(
+        f"  Penetración ERNC      : {metricas['penetracion_ernc_pct']:.1f}% "
+        f"({metricas['ernc_despachada_mw']:.1f} MW | "
+        f"Curtailment: {metricas['curtailment_ernc_mw']:.1f} MW)"
+    )
+    print(
+        f"  Reserva en Giro Sínc. : {metricas['reserva_sincrona_mw']:.1f} MW "
+        f"(Mín. exigido: {metricas['reserva_requerida_mw']:.1f} MW)"
+    )
 
-    print("\n--- Resultados del Flujo Nodal (Y_bus * V = I) ---")
-    for idx, nombre in enumerate(resultados["nombres_nodos"]):
-        v_pu = resultados["v_mag_pu"][idx]
-        v_kv = resultados["v_mag_kv"][idx]
-        ang = resultados["v_ang_deg"][idx]
+    print("\n--- Perfil Nodal de Voltajes (Y_bus * V = I) ---")
+    for idx, nombre in enumerate(resultados_flujo["nombres_nodos"]):
+        v_pu = resultados_flujo["v_mag_pu"][idx]
+        v_kv = resultados_flujo["v_mag_kv"][idx]
+        ang = resultados_flujo["v_ang_deg"][idx]
         print(
             f"  {nombre:<18} | |V| = {v_pu:.4f} p.u. ({v_kv:6.2f} kV) | "
             f"Ángulo = {ang:+6.2f}°"
         )
 
-    print("\n--- Flujos y Cargabilidad en Líneas ---")
-    for idx, nombre in enumerate(resultados["nombres_lineas"]):
-        flujo = resultados["p_flujo_mw"][idx]
-        carg = resultados["cargabilidad_pct"][idx]
-        alerta = " [SOBRECARGA]" if resultados["sobrecargadas"][idx] else ""
+    print("\n--- Flujos Activos y Cargabilidad en Líneas ---")
+    for idx, nombre in enumerate(resultados_flujo["nombres_lineas"]):
+        flujo = resultados_flujo["p_flujo_mw"][idx]
+        carg = resultados_flujo["cargabilidad_pct"][idx]
+        alerta = " [SOBRECARGA]" if resultados_flujo["sobrecargadas"][idx] else ""
         print(
             f"  {nombre:<14} | P = {flujo:+7.2f} MW | "
             f"Cargabilidad = {carg:5.1f}%{alerta}"
         )
 
-    f_v, f_op = sistema.generar_graficos_ieee(resultados)
+
+def ejecutar_simulacion_demo() -> None:
+    """Ejecuta comparativa completa y análisis N-1 para defensa en vivo."""
+    # 1. Escenario Base (solo mérito económico)
+    sis_base = crear_sistema_sen_demo()
+    met_base = sis_base.ejecutar_despacho_economico(
+        max_penetracion_ernc=1.0, reserva_en_giro_pct=0.0
+    )
+    flujo_base = sis_base.resolver_flujo_potencia("Barra_Polpaico")
+    imprimir_resultados_escenario(
+        "ESCENARIO 1: DESPACHO ECONÓMICO PURO (SIN RESTRICCIONES DE INERCIA)",
+        sis_base,
+        met_base,
+        flujo_base,
+    )
+
+    # 2. Escenario Seguro (Tope 30% ERNC + Reserva en Giro Síncrona 35%)
+    sis_seguro = crear_sistema_sen_demo()
+    met_seguro = sis_seguro.ejecutar_despacho_economico(
+        max_penetracion_ernc=0.30, reserva_en_giro_pct=0.35
+    )
+    flujo_seguro = sis_seguro.resolver_flujo_potencia("Barra_Polpaico")
+    imprimir_resultados_escenario(
+        "ESCENARIO 2: DESPACHO SEGURO (MÁX. 30% ERNC + 35% RESERVA EN GIRO)",
+        sis_seguro,
+        met_seguro,
+        flujo_seguro,
+    )
+
+    sobrecosto = (
+        met_seguro["costo_total_usd_h"] - met_base["costo_total_usd_h"]
+    )
+    print(f"\n{'=' * 68}")
+    print(" COMPARATIVA ECONÓMICA Y ANÁLISIS DE CONTINGENCIAS N-1 (ESC. SEGURO)")
+    print(f"{'=' * 68}")
+    print(
+        f"  Sobrecosto por Seguridad Operativa : +{sobrecosto:,.2f} USD/h "
+        f"(+{(sobrecosto / met_base['costo_total_usd_h']) * 100:.1f}%)"
+    )
+
+    print("\n--- Evaluación Vectorizada de Contingencias Simples (N-1) ---")
+    contingencias = sis_seguro.analizar_contingencias_n1("Barra_Polpaico")
+    for item in contingencias:
+        if item["estado"] == "ISLA ELÉCTRICA":
+            detalle = "Barra radial aislada (requiere respaldo local)"
+        else:
+            detalle = (
+                f"V_min = {item['v_min_pu']:.4f} p.u. | "
+                f"Carg. máx = {item['carg_max_pct']:.1f}%"
+            )
+        print(
+            f"  Falla {item['linea_fuera']:<12} -> "
+            f"[{item['estado']:<14}] {detalle}"
+        )
+
+    f_v, f_op = sis_seguro.generar_graficos_ieee(flujo_seguro)
     print(f"\nGráficos IEEE exportados correctamente: {f_v}, {f_op}")
 
 
